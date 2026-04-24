@@ -1,0 +1,715 @@
+//! Multiplayer rooms over WebSocket. The server owns the game state and sends snapshots, and
+//! clients show them smoothly.
+import collections
+import core
+import json
+import math
+import strings
+import tcp
+import time
+import websocket
+
+private const Version = 1
+private const MaxQueued = 512
+
+/// One moving thing in a snapshot. The room chooses the meaning of the values, such as x and y.
+/// Give a thing that jumps to another place a new ID, because clients blend between values.
+struct State {
+    var id: Int
+    var values: [Float]
+}
+
+/// What a client learned since the last frame.
+enum Event {
+    /// The server accepted the client.
+    Open(id: Int)
+    Joined(id: Int, name: String)
+    Left(id: Int)
+    Message(kind: String, data: json.Value)
+    Closed(reason: String)
+}
+
+private struct Packet {
+    var kind: String
+    var data: json.Value = json.Value.Null
+}
+
+private struct Hello {
+    var version: Int
+    var room: String
+    var name: String
+}
+
+private struct Person {
+    var id: Int
+    var name: String = ""
+}
+
+private struct Welcome {
+    var id: Int
+    var members: [Person]
+}
+
+private struct Snapshot {
+    var time: Int
+    var states: [State]
+}
+
+private fn pack<T: __rook_json_encode>(kind: String, data: T) -> String {
+    match json.toValue<T>(data) {
+        Err(error) => { assert(false, "${kind}: ${error}") }
+        Ok(value) => {
+            match json.encode<Packet>(Packet(kind, value)) {
+                Ok(text) => { return text }
+                Err(error) => { assert(false, "${kind}: ${error}") }
+            }
+        }
+    }
+    return ""
+}
+
+// Texts wait here in order, while only the newest snapshot is worth sending.
+private class Outbox {
+    var texts = collections.Queue<String>()
+    var snapshot: String = ""
+
+    async fn write(connection: websocket.Connection) {
+        while true {
+            var text = this.snapshot
+            match this.texts.pop() {
+                Some(next) => { text = next }
+                None => { this.snapshot = "" }
+            }
+            if text == "" { yield; continue }
+            match await connection.send(text) {
+                Ok(_) => {}
+                Err(_) => { return }
+            }
+        }
+    }
+}
+
+/// A player in a room.
+class Member {
+    var id: Int
+    var name: String
+    // The server uses these.
+    var outbox: Outbox = Outbox()
+    var reason: String = ""
+    var code: Int = 1000
+
+    /// Send a message to this player only.
+    fn send<T: __rook_json_encode>(kind: String, data: T) {
+        checkKind(kind)
+        this.queue(pack<T>(kind, data))
+    }
+
+    /// Close the connection. The room's `left` runs afterwards.
+    fn kick(reason: String) { this.leave(4000, reason) }
+
+    fn leave(code: Int, reason: String) {
+        if this.reason != "" { return }
+        this.code = code
+        this.reason = reason
+    }
+    fn queue(text: String) {
+        if this.outbox.texts.size() >= MaxQueued { this.leave(4000, "the connection is too slow") }
+        else { this.outbox.texts.push(text) }
+    }
+}
+
+private fn checkKind(kind: String) {
+    assert(kind != "" && !strings.startsWith(kind, "$"), "a message kind cannot start with $")
+}
+
+/// The rules of a game for one group of players. Extend it and override what you need.
+class Room {
+    var name: String = ""
+    var members: [Member] = []
+    var capacity: Int = 8
+
+    /// A player arrived. `members` already contains the player.
+    fn joined(member: Member) {}
+    fn left(member: Member) {}
+    /// A message from a player. Never trust its contents. `json.fromValue` checks the shape.
+    fn received(member: Member, kind: String, data: json.Value) {}
+    /// Advance the game by `dt` seconds.
+    fn step(dt: Float) {}
+    /// The things that clients see. The server sends them after each step.
+    fn states() -> [State] { return [] }
+
+    /// Send a message to every player.
+    fn broadcast<T: __rook_json_encode>(kind: String, data: T) {
+        checkKind(kind)
+        let text = pack<T>(kind, data)
+        for member in this.members { member.queue(text) }
+    }
+}
+
+/// Accepts players and runs their rooms. A room starts with its first player and ends with
+/// its last one.
+class Server {
+    /// Builds a room for a name that a player asked for.
+    var create: fn(String) -> Room
+    /// Steps and snapshots per second.
+    var rate: Int = 20
+    var maxRooms: Int = 32
+    var maxMembers: Int = 200
+    /// Messages that one player may send per second.
+    var maxMessages: Int = 120
+    /// The websites that may connect, such as `https://example.com`. Empty allows all.
+    var origins: [String] = []
+    private var rooms = collections.Map<String, Room>()
+    private var listeners: [tcp.Listener] = []
+    private var lastId: Int = 0
+    private var count: Int = 0
+    private var connections: Int = 0
+    private var stopped: Int = 0
+    private var started: Int = time.monotonicMillis()
+
+    /// Open a port and return its number. Port 0 selects a free one.
+    fn listen(host: String, port: Int) -> core.Result<Int, String> {
+        let listener = tcp.listen(host, port)?
+        this.listeners.push(listener)
+        return Ok(listener.port)
+    }
+
+    /// The same with TLS, for `wss://` addresses.
+    fn listenTLS(host: String, port: Int, cert: String, key: String) -> core.Result<Int, String> {
+        let listener = tcp.listenTLS(host, port, cert, key)?
+        this.listeners.push(listener)
+        return Ok(listener.port)
+    }
+
+    /// Serve players until `stop`.
+    async fn run() {
+        assert(this.rate > 0 && this.rate <= 120, "the rate lies between 1 and 120")
+        assert(this.listeners.length > 0, "call listen first")
+        let services: [Task<core.Result<Int, String>>] = []
+        for listener in this.listeners { services.push(websocket.serve(listener, this.attend)) }
+        let interval = 1000.0 / this.rate
+        var next = time.monotonicMillis() + interval
+        while true {
+            var active = false
+            for service in services {
+                if !service.done() { service.resume(); active = true }
+            }
+            if !active { return }
+            let now = time.monotonicMillis()
+            if this.stopped > 0 && (this.connections == 0 || now - this.stopped > 5000) {
+                for listener in this.listeners { listener.close() }
+                continue
+            }
+            if now >= next {
+                this.step()
+                next += interval
+                // Skip steps after a long pause.
+                if now - next > 250 { next = now + interval }
+            }
+            yield
+        }
+    }
+
+    /// Say goodbye to all players. `run` returns when they have left, after five seconds at most.
+    fn stop() {
+        if this.stopped > 0 { return }
+        this.stopped = time.monotonicMillis()
+        for room in this.rooms.values() {
+            for member in room.members { member.leave(1001, "the server is closing") }
+        }
+    }
+
+    private fn step() {
+        for room in this.rooms.values() {
+            room.step(1.0 / this.rate)
+            let states: [State] = []
+            for state in room.states() {
+                let values: [Float] = []
+                for value in state.values { values.push(math.round(value * 1000) / 1000) }
+                states.push(State(state.id, values))
+            }
+            let text = pack<Snapshot>("$state", Snapshot(time.monotonicMillis() - this.started, states))
+            for member in room.members { member.outbox.snapshot = text }
+        }
+    }
+
+    // Returns the reason to refuse a player, or an empty string.
+    private fn admit(hello: Hello, member: Member) -> String {
+        if this.stopped > 0 { return "the server is closing" }
+        if hello.version != Version { return "the game has another version" }
+        if hello.room == "" || hello.room.length > 64 { return "invalid room name" }
+        if hello.name.length > 32 { return "the name is too long" }
+        if this.count >= this.maxMembers { return "the server is full" }
+        if !this.rooms.contains(hello.room) {
+            if this.rooms.size() >= this.maxRooms { return "the server is full" }
+            let room = this.create(hello.room)
+            room.name = hello.room
+            this.rooms.set(hello.room, room)
+        }
+        match this.rooms.get(hello.room) {
+            None => { return "invalid room name" }
+            Some(room) => {
+                if room.members.length >= room.capacity { return "the room is full" }
+                this.lastId += 1
+                member.id = this.lastId
+                member.name = hello.name
+                let people: [Person] = []
+                for other in room.members { people.push(Person(other.id, other.name)) }
+                member.queue(pack<Welcome>("$welcome", Welcome(member.id, people)))
+                let news = pack<Person>("$joined", Person(member.id, member.name))
+                for other in room.members { other.queue(news) }
+                room.members.push(member)
+                this.count += 1
+                room.joined(member)
+            }
+        }
+        return ""
+    }
+
+    private fn remove(room: Room, member: Member) {
+        for i in 0..room.members.length {
+            if room.members[i] == member { room.members.remove(i); break }
+        }
+        this.count -= 1
+        let news = pack<Person>("$left", Person(member.id))
+        for other in room.members { other.queue(news) }
+        room.left(member)
+        if room.members.length == 0 { this.rooms.remove(room.name) }
+    }
+
+    private async fn attend(connection: websocket.Connection) {
+        this.connections += 1
+        await this.welcome(connection)
+        this.connections -= 1
+    }
+
+    private async fn welcome(connection: websocket.Connection) {
+        if this.origins.length > 0 {
+            let origin = core.valueOr(connection.headers.get("origin"), "")
+            if !collections.contains(this.origins, origin) {
+                await connection.closeWith(1008, "this website may not connect")
+                return
+            }
+        }
+        connection.timeoutMillis = 10000
+        let member = Member(0, "")
+        var problem = "expected a join request"
+        var roomName = ""
+        match await connection.receive() {
+            Ok(message) => {
+                match message {
+                    Text(text) => {
+                        match greeting(text) {
+                            Ok(hello) => { problem = this.admit(hello, member); roomName = hello.room }
+                            Err(_) => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Err(_) => { return }
+        }
+        if problem != "" { await connection.closeWith(4000, problem); return }
+        match this.rooms.get(roomName) {
+            None => {}
+            Some(room) => {
+                let reader = this.read(connection, room, member)
+                let writer = member.outbox.write(connection)
+                while member.reason == "" && !reader.done() && !writer.done() {
+                    reader.resume()
+                    writer.resume()
+                    yield
+                }
+                reader.cancel()
+                writer.cancel()
+                this.remove(room, member)
+                await connection.closeWith(member.code, member.reason)
+            }
+        }
+    }
+
+    private async fn read(connection: websocket.Connection, room: Room, member: Member) {
+        connection.timeoutMillis = 20000
+        var second = 0
+        var received = 0
+        while member.reason == "" {
+            match await connection.receive() {
+                Err(_) => { return }
+                Ok(message) => {
+                    match message {
+                        Text(text) => {
+                            let now = time.monotonicMillis() / 1000
+                            if now != second { second = now; received = 0 }
+                            received += 1
+                            if received > this.maxMessages { member.leave(4000, "too many messages"); return }
+                            if text.length > 65536 { member.leave(1009, "the message is too long"); return }
+                            match json.decode<Packet>(text) {
+                                Err(_) => { member.leave(4000, "invalid message"); return }
+                                Ok(packet) => {
+                                    if packet.kind == "$ping" { member.queue(pack("$pong", packet.data)) }
+                                    else if strings.startsWith(packet.kind, "$") {
+                                        member.leave(4000, "invalid message")
+                                        return
+                                    } else { room.received(member, packet.kind, packet.data) }
+                                }
+                            }
+                        }
+                        Binary(_) => { member.leave(1003, "expected text"); return }
+                        Closed(_, _) => { return }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fn greeting(text: String) -> core.Result<Hello, String> {
+    let packet = json.decode<Packet>(text)?
+    if packet.kind != "$join" { return Err("expected a join request") }
+    return json.fromValue<Hello>(packet.data)
+}
+
+// Snapshots in server time, and how far that clock lies behind the local one.
+private class Timeline {
+    var snapshots: [Snapshot] = []
+    private var offsets: [Int] = []
+    private var slot: Int = 0
+
+    fn add(snapshot: Snapshot, now: Int) {
+        let last = this.snapshots.length - 1
+        if last >= 0 && snapshot.time <= this.snapshots[last].time { return }
+        this.snapshots.push(snapshot)
+        let offset = now - snapshot.time
+        if this.offsets.length < 32 { this.offsets.push(offset) }
+        else { this.offsets[this.slot] = offset; this.slot = (this.slot + 1) % 32 }
+        if this.snapshots.length > 128 { this.snapshots.remove(0) }
+    }
+
+    fn view(now: Int, delay: Int) -> [State] {
+        if this.snapshots.length == 0 { return [] }
+        // The fastest delivery is closest to the true difference between the clocks.
+        var offset = this.offsets[0]
+        for item in this.offsets { offset = math.minInt(offset, item) }
+        let moment = now - offset - delay
+        while this.snapshots.length > 1 && this.snapshots[1].time <= moment {
+            this.snapshots.remove(0)
+        }
+        let from = this.snapshots[0]
+        if this.snapshots.length == 1 || moment <= from.time { return copy(from.states) }
+        let to = this.snapshots[1]
+        let share = float(moment - from.time) / (to.time - from.time)
+        let targets = collections.Map<Int, [Float]>()
+        for state in to.states { targets.set(state.id, state.values) }
+        let result: [State] = []
+        for state in from.states {
+            let target = core.valueOr(targets.get(state.id), state.values)
+            let values: [Float] = []
+            for i in 0..state.values.length {
+                var value = state.values[i]
+                if i < target.length { value += (target[i] - value) * share }
+                values.push(value)
+            }
+            result.push(State(state.id, values))
+        }
+        return result
+    }
+}
+
+private fn copy(states: [State]) -> [State] {
+    let result: [State] = []
+    for state in states { result.push(State(state.id, collections.slice(state.values, 0, state.values.length))) }
+    return result
+}
+
+/// A player's connection to a server. Call `update` once per frame.
+class Client {
+    /// The player's own ID, or 0 before the server accepted the client.
+    var id: Int = 0
+    /// How far in the past `states` shows the others, in milliseconds. Two or three snapshot
+    /// intervals hide most network jitter.
+    var delay: Int = 100
+    /// Milliseconds for a message to the server and back. 0 before the first measurement.
+    var latency: Int = 0
+    private var session: [Task<Void>] = []
+    private var outbox: Outbox = Outbox()
+    private var events: collections.Queue<Event> = collections.Queue<Event>()
+    private var timeline: Timeline = Timeline()
+    private var closing: Bool = false
+
+    /// Start to connect. `Event.Open` or `Event.Closed` follows.
+    fn connect(url: String, room: String, name: String) {
+        assert(!this.active(), "the client is already connected")
+        this.id = 0
+        this.latency = 0
+        this.closing = false
+        this.outbox = Outbox()
+        this.timeline = Timeline()
+        this.outbox.texts.push(pack<Hello>("$join", Hello(Version, room, name)))
+        this.session = [this.talk(url)]
+    }
+
+    /// True from `connect` until the connection has ended.
+    fn active() -> Bool { return this.session.length > 0 }
+
+    /// Exchange data with the server. It never waits.
+    fn update() {
+        if !this.active() { return }
+        this.session[0].resume()
+        if this.session[0].done() { this.session = [] }
+    }
+
+    /// Take the next event.
+    fn poll() -> core.Option<Event> { return this.events.pop() }
+
+    /// Send a message to the room. Messages before `Event.Open` and after the end are dropped.
+    fn send<T: __rook_json_encode>(kind: String, data: T) {
+        checkKind(kind)
+        if this.id != 0 && this.active() && this.outbox.texts.size() < MaxQueued {
+            this.outbox.texts.push(pack<T>(kind, data))
+        }
+    }
+
+    /// The things in the room, blended between two snapshots.
+    fn states() -> [State] { return this.timeline.view(time.monotonicMillis(), this.delay) }
+
+    /// The newest snapshot, for example to correct the player's own position.
+    fn latest() -> [State] {
+        let count = this.timeline.snapshots.length
+        if count == 0 { return [] }
+        return copy(this.timeline.snapshots[count - 1].states)
+    }
+
+    /// Leave the room. Keep calling `update` until `active` is false to say goodbye properly.
+    fn close() { this.closing = true }
+
+    private async fn talk(url: String) {
+        var reason = "the connection was lost"
+        match await websocket.connect(url) {
+            Err(error) => { reason = error }
+            Ok(connection) => {
+                let reader = this.read(connection)
+                let writer = this.outbox.write(connection)
+                var pinged = time.monotonicMillis()
+                while !this.closing && !reader.done() && !writer.done() {
+                    reader.resume()
+                    writer.resume()
+                    let now = time.monotonicMillis()
+                    if this.id != 0 && now - pinged >= 2000 {
+                        pinged = now
+                        this.outbox.texts.push(pack<Int>("$ping", now))
+                    }
+                    yield
+                }
+                if reader.done() { reason = reader.value() }
+                else if this.closing { reason = "" }
+                reader.cancel()
+                writer.cancel()
+                await connection.close()
+            }
+        }
+        this.events.push(Event.Closed(reason))
+        this.id = 0
+    }
+
+    // Returns the reason why the connection ended.
+    private async fn read(connection: websocket.Connection) -> String {
+        while true {
+            match await connection.receive() {
+                Err(error) => { return error }
+                Ok(message) => {
+                    match message {
+                        Text(text) => {
+                            match this.accept(text) {
+                                Ok(_) => {}
+                                Err(error) => { return "invalid message: ${error}" }
+                            }
+                        }
+                        Binary(_) => { return "invalid message" }
+                        Closed(_, reason) => {
+                            if reason == "" { return "the server closed the connection" }
+                            return reason
+                        }
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
+    private fn accept(text: String) -> core.Result<Bool, String> {
+        let packet = json.decode<Packet>(text)?
+        if packet.kind == "$state" {
+            this.timeline.add(json.fromValue<Snapshot>(packet.data)?, time.monotonicMillis())
+        } else if packet.kind == "$welcome" {
+            let welcome = json.fromValue<Welcome>(packet.data)?
+            this.id = welcome.id
+            this.events.push(Event.Open(welcome.id))
+            for person in welcome.members { this.events.push(Event.Joined(person.id, person.name)) }
+        } else if packet.kind == "$joined" {
+            let person = json.fromValue<Person>(packet.data)?
+            this.events.push(Event.Joined(person.id, person.name))
+        } else if packet.kind == "$left" {
+            this.events.push(Event.Left(json.fromValue<Person>(packet.data)?.id))
+        } else if packet.kind == "$pong" {
+            this.latency = time.monotonicMillis() - json.asInt(packet.data)?
+        } else { this.events.push(Event.Message(packet.kind, packet.data)) }
+        return Ok(true)
+    }
+}
+
+private struct Move {
+    var x: Float
+}
+
+private class Arena extends Room {
+    var places = collections.Map<Int, Float>()
+    var log: String = ""
+
+    override fn joined(member: Member) { this.places.set(member.id, 0) }
+    override fn left(member: Member) { this.places.remove(member.id) }
+    override fn received(member: Member, kind: String, data: json.Value) {
+        if kind == "kick me" { member.kick("as you wish"); return }
+        match json.fromValue<Move>(data) {
+            Ok(move) => { this.places.set(member.id, move.x); this.broadcast("moved", member.id) }
+            Err(error) => member.send("problem", error)
+        }
+    }
+    override fn states() -> [State] {
+        let result: [State] = []
+        for (id, x) in this.places.items() { result.push(State(id, [x])) }
+        return result
+    }
+}
+
+private fn arena(name: String) -> Room {
+    let room = Arena()
+    room.capacity = 2
+    return room
+}
+
+private class Table {
+    var server: Server
+    var url: String = ""
+    var running: Task<Void>
+    var clients: [Client] = []
+    var logs: [String] = []
+
+    fn join(room: String, name: String) -> Client {
+        let client = Client()
+        client.connect(this.url, room, name)
+        this.clients.push(client)
+        this.logs.push("")
+        return client
+    }
+
+    // Runs everyone until a client has seen a text in its log.
+    fn wait(index: Int, text: String) {
+        let start = time.monotonicMillis()
+        while !strings.contains(this.logs[index], text) {
+            assert(time.monotonicMillis() - start < 5000, "${text} in ${this.logs[index]}")
+            this.turn()
+        }
+    }
+
+    fn turn() {
+        if !this.running.done() { this.running.resume() }
+        for i in 0..this.clients.length {
+            this.clients[i].update()
+            while true {
+                var line = ""
+                match this.clients[i].poll() {
+                    None => { break }
+                    Some(event) => {
+                        match event {
+                            Open(id) => { line = "open ${id}" }
+                            Joined(id, name) => { line = "joined ${id} ${name}" }
+                            Left(id) => { line = "left ${id}" }
+                            Message(kind, data) => {
+                                line = "${kind} ${match json.stringify(data) { Ok(text) => text, Err(e) => e }}"
+                            }
+                            Closed(reason) => { line = "closed ${reason}" }
+                        }
+                    }
+                }
+                this.logs[i] += line + ";"
+            }
+        }
+        time.sleepMillis(1)
+    }
+}
+
+private fn table() -> Table {
+    let server = Server(arena)
+    server.rate = 100
+    server.maxRooms = 2
+    match server.listen("127.0.0.1", 0) {
+        Ok(port) => { return Table(server, "ws://127.0.0.1:${port}", server.run()) }
+        Err(error) => assert(false, error)
+    }
+    return Table(server, "", server.run())
+}
+
+test "rooms, messages, and snapshots" {
+    let table = table()
+    let first = table.join("a", "Rani")
+    table.wait(0, "open 1;")
+    let second = table.join("a", "Budi")
+    table.wait(1, "open 2;joined 1 Rani;")
+    table.wait(0, "joined 2 Budi;")
+    first.send("move", Move(2.5))
+    table.wait(1, "moved 1;")
+    second.send("move", "nothing")
+    table.wait(1, "problem \"$: expected a JSON object\";")
+    assert(!strings.contains(table.logs[0], "problem"), "only to one player")
+    first.delay = 0
+    for _ in 0..200 { table.turn() }
+    var seen = ""
+    for state in first.states() { seen += "${state.id}:${state.values[0]} " }
+    assert(seen == "1:2.5 2:0 ", seen)
+    assert(first.latest().length == 2, "newest snapshot")
+    second.close()
+    table.wait(0, "left 2;")
+    table.wait(1, "closed ;")
+    assert(!second.active() && second.id == 0, "ended")
+    first.send("kick me", 0)
+    table.wait(0, "closed as you wish;")
+    table.server.stop()
+    while !table.running.done() { table.turn() }
+}
+
+test "limits" {
+    let table = table()
+    table.join("a", "1")
+    table.join("a", "2")
+    table.wait(0, "open")
+    table.wait(1, "open")
+    table.join("a", "3")
+    table.wait(2, "closed the room is full;")
+    table.join("b", "4")
+    table.wait(3, "open")
+    table.join("c", "5")
+    table.wait(4, "closed the server is full;")
+    table.join("", "6")
+    table.wait(5, "closed invalid room name;")
+    for _ in 0..200 { table.clients[0].send("move", Move(1)) }
+    table.wait(0, "closed too many messages;")
+    table.server.stop()
+    table.wait(1, "closed the server is closing;")
+    while !table.running.done() { table.turn() }
+    table.join("a", "7")
+    table.wait(6, "closed ")
+}
+
+test "blending between snapshots" {
+    let line = Timeline()
+    assert(line.view(0, 100).length == 0, "empty")
+    line.add(Snapshot(1000, [State(1, [0, 10]), State(2, [5])]), 5020)
+    line.add(Snapshot(1100, [State(1, [10, 10]), State(3, [7])]), 5105)
+    line.add(Snapshot(1050, [State(1, [99, 99])]), 5110)
+    // The clocks differ by 4005, so 5205 shows the server at 1100 - 50.
+    let middle = line.view(5155, 100)
+    assert(middle.length == 2 && middle[0].values[0] == 5 && middle[0].values[1] == 10, "halfway")
+    assert(middle[1].id == 2 && middle[1].values[0] == 5, "a vanished thing stays in place")
+    let late = line.view(9000, 100)
+    assert(late.length == 2 && late[1].id == 3 && late[0].values[0] == 10, "the newest state")
+}
